@@ -96,6 +96,7 @@ def test_graph_send_payload_success_and_error(monkeypatch: Any) -> None:
 
 
 def test_send_without_graph_chat_uses_applescript_fallback(monkeypatch: Any) -> None:
+    monkeypatch.setattr("teams_mcp.client.sys.platform", "darwin")
     called: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
         TeamsClient,
@@ -104,3 +105,11 @@ def test_send_without_graph_chat_uses_applescript_fallback(monkeypatch: Any) -> 
     )
     assert TeamsClient("token").send_message("hello", recipient="Person") == {"status": "sent"}
     assert called == [("hello", "Person")]
+
+
+def test_send_without_graph_chat_never_automates_the_desktop_on_linux(monkeypatch: Any) -> None:
+    monkeypatch.setattr("teams_mcp.client.sys.platform", "linux")
+    monkeypatch.setattr("teams_mcp.client.subprocess.run", lambda *_a, **_k: 1 / 0)
+    result = TeamsClient("token").send_message("hello", recipient="Person")
+    assert result["status"] == "error"
+    assert "TEAMS_ACCESS_TOKEN" in result["error"]

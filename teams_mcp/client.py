@@ -68,7 +68,7 @@ class TeamsClient:
 
         return [{
             "status": "info",
-            "message": "Desktop UI integration active. For direct background REST reading, set TEAMS_ACCESS_TOKEN."
+            "message": "Reading Teams chats needs TEAMS_ACCESS_TOKEN (Microsoft Graph)."
         }]
 
     def send_message(self, message: str, chat_id: Optional[str] = None, recipient: Optional[str] = None) -> Dict[str, Any]:
@@ -89,4 +89,6 @@ class TeamsClient:
             except Exception as e:
                 return {"status": "error", "error": str(e)}
 
+        if sys.platform != "darwin":
+            return {"status": "error", "error": "Sending on this platform needs TEAMS_ACCESS_TOKEN and --chat-id; desktop automation is macOS only."}
         return self.send_via_applescript(message, chat_title=recipient)
