@@ -12,7 +12,8 @@ from rich.table import Table
 
 from teams_mcp import __version__
 from teams_mcp.agent import build_schema
-from teams_mcp.client import TeamsClient
+from teams_mcp.auth import AuthError, signin_provider
+from teams_mcp.client import ChatLookupError, TeamsClient
 
 console = Console()
 
@@ -20,12 +21,9 @@ console = Console()
 class TeamsClientPort(Protocol):
     """Operations the CLI uses, injectable for isolated command checks."""
 
-    def send_message(
-        self,
-        message: str,
-        chat_id: str | None = None,
-        recipient: str | None = None,
-    ) -> dict[str, Any]: ...
+    def send_message(self, message: str, chat_id: str) -> dict[str, Any]: ...
+
+    def resolve_chat(self, recipient: str) -> dict[str, str]: ...
 
     def read_recent_messages(self, limit: int = 10) -> list[dict[str, Any]]: ...
 
@@ -48,6 +46,7 @@ def cli(ctx: click.Context) -> None:
     """Microsoft Teams command line tools."""
     ctx.ensure_object(dict)
     ctx.obj.setdefault("client_factory", TeamsClient)
+    ctx.obj.setdefault("auth_factory", signin_provider)
 
 
 def _client(ctx: click.Context) -> TeamsClientPort:
@@ -62,14 +61,20 @@ def _client(ctx: click.Context) -> TeamsClientPort:
     "-c",
     type=click.STRING,
     default=None,
-    help="Microsoft Graph chat ID (when using the Graph API).",
+    help="Microsoft Graph chat ID.",
 )
 @click.option(
     "--recipient",
     "-r",
     type=click.STRING,
     default=None,
-    help="Recipient or Teams window title filter.",
+    help="Display name or email of the other person in a one-on-one chat; "
+    "resolved through /me/chats. Fails on zero or several matches.",
+)
+@click.option(
+    "--approve-send",
+    is_flag=True,
+    help="Really send. Without it, print what would be sent and send nothing.",
 )
 @click.option("-j", "--json", "as_json", is_flag=True, help="Output JSON.")
 @click.pass_context
@@ -78,24 +83,62 @@ def send_cmd(
     message: str,
     chat_id: str | None,
     recipient: str | None,
+    approve_send: bool,
     as_json: bool,
 ) -> None:
-    """Send a message to Microsoft Teams."""
-    response = _client(ctx).send_message(
-        message=message,
-        chat_id=chat_id,
-        recipient=recipient,
-    )
+    """Send a Teams chat message through Microsoft Graph (needs --approve-send)."""
+    if bool(chat_id) == bool(recipient):
+        raise click.UsageError("Give exactly one of --chat-id or --recipient.")
+    client = _client(ctx)
+    name = None
+    if recipient:
+        try:
+            chat = client.resolve_chat(recipient)
+        except (ChatLookupError, AuthError, OSError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        chat_id, name = chat["id"], chat["name"]
+    assert chat_id
+
+    if not approve_send:
+        preview = {
+            "status": "not_sent",
+            "reason": "--approve-send not given",
+            "chat_id": chat_id,
+            "recipient": name,
+            "message": message,
+        }
+        if as_json:
+            click.echo(json.dumps(preview, ensure_ascii=False))
+        else:
+            target = f"{name} ({chat_id})" if name else chat_id
+            click.echo(f"NOT SENT (add --approve-send to send).\nTo: {target}\nMessage: {message}")
+        return
+
+    response = client.send_message(message=message, chat_id=chat_id)
     if as_json:
         click.echo(json.dumps(response, ensure_ascii=False))
     elif response.get("status") == "sent":
-        console.print(
-            f"[bold green]✓ Message sent to Teams via {response.get('channel')}[/bold green]"
-        )
-    else:
-        console.print(
-            f"[bold red]✗ Failed to send message:[/bold red] {response.get('error')}"
-        )
+        console.print(f"[bold green]Message sent to Teams chat {chat_id}[/bold green]", markup=True)
+    if response.get("status") != "sent":
+        if not as_json:
+            click.echo(f"Failed to send message: {response.get('error')}")
+        ctx.exit(1)
+
+
+@cli.group("auth", no_args_is_help=True)
+def auth_group() -> None:
+    """Microsoft Graph sign-in."""
+
+
+@auth_group.command("login")
+@click.pass_context
+def auth_login(ctx: click.Context) -> None:
+    """Sign in with a device code; stores the refresh token with secret-tool."""
+    try:
+        ctx.obj["auth_factory"]().login(click.echo)
+    except AuthError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Signed in. Refresh token stored in the keyring (secret-tool).")
 
 
 @cli.command("read")
