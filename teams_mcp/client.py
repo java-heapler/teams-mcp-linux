@@ -1,94 +1,95 @@
-"""Microsoft Teams reader/writer client using AppleScript automation and Microsoft Graph API fallback."""
+"""Microsoft Teams client over Microsoft Graph."""
 
-import subprocess
+from __future__ import annotations
+
 import json
-import os
-import sys
-from typing import Dict, Any, List, Optional
+import urllib.request
+from typing import Any, Protocol
+
+from teams_mcp.auth import AuthError, StaticToken, TokenSource, build_token_provider
+
+GRAPH = "https://graph.microsoft.com/v1.0"
+
+
+class ChatLookupError(LookupError):
+    """--recipient matched no chat or more than one."""
+
+
+class HttpPort(Protocol):
+    def request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None = None
+    ) -> dict[str, Any]: ...
+
+
+class UrllibHttp:
+    def request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None = None
+    ) -> dict[str, Any]:
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode() or "{}")
 
 
 class TeamsClient:
-    """Read and write to Microsoft Teams via AppleScript (macOS desktop client) or Graph API."""
+    """Read chats, find a one-on-one chat, and send through Graph."""
 
-    def __init__(self, token: Optional[str] = None):
-        self.token = token or os.environ.get("TEAMS_ACCESS_TOKEN")
+    def __init__(
+        self,
+        token: str | None = None,
+        http: HttpPort | None = None,
+        tokens: TokenSource | None = None,
+    ) -> None:
+        self._tokens = tokens or (StaticToken(token) if token else None)
+        self._http = http or UrllibHttp()
 
-    def send_via_applescript(self, message: str, chat_title: Optional[str] = None) -> Dict[str, Any]:
-        """Send message via AppleScript to Microsoft Teams desktop app on macOS.
-        
-        Focuses the chat, sets the message, and sends it.
-        """
-        escaped_message = message.replace('"', '\\"')
-        script = f'''
-        tell application "System Events"
-            set teamsProc to first process whose name contains "Teams" or bundle identifier contains "teams"
-            if not (exists teamsProc) then
-                return "ERROR: Microsoft Teams process not running"
-            end if
-            set frontmost of teamsProc to true
-            delay 0.3
-            keystroke "{escaped_message}"
-            delay 0.2
-            keystroke return
-            return "SUCCESS"
-        end tell
-        '''
-        res = self._run_osascript(script)
-        if "ERROR" in res:
-            return {"status": "error", "error": res}
-        return {"status": "sent", "channel": "applescript", "chat": chat_title}
+    def _call(self, method: str, url: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._tokens is None:
+            self._tokens = build_token_provider()
+        headers = {
+            "Authorization": f"Bearer {self._tokens.access_token()}",
+            "Content-Type": "application/json",
+        }
+        data = json.dumps(body).encode() if body is not None else None
+        return self._http.request(method, url, headers, data)
 
-    def _run_osascript(self, script: str) -> str:
+    def read_recent_messages(self, limit: int = 10) -> list[dict[str, Any]]:
         try:
-            p = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=True)
-            return p.stdout.strip()
-        except subprocess.CalledProcessError as e:
-            return f"ERROR: {e.stderr.strip()}"
-        except Exception as e:
-            return f"ERROR: {str(e)}"
+            return self._call("GET", f"{GRAPH}/me/chats?$top={limit}").get("value", [])
+        except AuthError as exc:
+            return [{"status": "info", "message": str(exc)}]
+        except Exception as exc:
+            return [{"error": str(exc)}]
 
-    def read_recent_messages(self, limit: int = 10) -> List[Dict[str, Any]]:
-        """Read recent messages.
-        
-        If MS Graph token is provided, queries Microsoft Graph API /me/chats or /me/joinedTeams.
-        Otherwise provides local state or instructions.
-        """
-        if self.token:
-            import urllib.request
-            req = urllib.request.Request(
-                f"https://graph.microsoft.com/v1.0/me/chats?$top={limit}",
-                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+    def resolve_chat(self, recipient: str) -> dict[str, str]:
+        """One-on-one chat whose other member's display name or email matches exactly."""
+        wanted = recipient.strip().casefold()
+        if not wanted:
+            raise ChatLookupError("Recipient is empty.")
+        matches: list[dict[str, str]] = []
+        url: str | None = f"{GRAPH}/me/chats?$expand=members&$top=50"
+        while url:
+            page = self._call("GET", url)
+            for chat in page.get("value", []):
+                if chat.get("chatType") != "oneOnOne":
+                    continue
+                for member in chat.get("members") or []:
+                    keys = {(member.get("displayName") or "").casefold(), (member.get("email") or "").casefold()}
+                    if wanted in keys:
+                        matches.append({"id": chat["id"], "name": member.get("displayName") or member.get("email")})
+                        break
+            url = page.get("@odata.nextLink")
+        if not matches:
+            raise ChatLookupError(f"No one-on-one chat with {recipient!r}.")
+        if len(matches) > 1:
+            ids = ", ".join(m["id"] for m in matches)
+            raise ChatLookupError(
+                f"{len(matches)} one-on-one chats match {recipient!r} ({ids}); pass --chat-id."
             )
-            try:
-                with urllib.request.urlopen(req) as resp:
-                    data = json.loads(resp.read().decode())
-                    return data.get("value", [])
-            except Exception as e:
-                return [{"error": str(e)}]
+        return matches[0]
 
-        return [{
-            "status": "info",
-            "message": "Reading Teams chats needs TEAMS_ACCESS_TOKEN (Microsoft Graph)."
-        }]
-
-    def send_message(self, message: str, chat_id: Optional[str] = None, recipient: Optional[str] = None) -> Dict[str, Any]:
-        """Send a message via Graph API if chat_id and token are present, else fallback to AppleScript."""
-        if self.token and chat_id:
-            import urllib.request
-            url = f"https://graph.microsoft.com/v1.0/chats/{chat_id}/messages"
-            payload = json.dumps({"body": {"content": message}}).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
-                method="POST"
-            )
-            try:
-                with urllib.request.urlopen(req) as resp:
-                    return {"status": "sent", "channel": "graph_api", "response": json.loads(resp.read().decode())}
-            except Exception as e:
-                return {"status": "error", "error": str(e)}
-
-        if sys.platform != "darwin":
-            return {"status": "error", "error": "Sending on this platform needs TEAMS_ACCESS_TOKEN and --chat-id; desktop automation is macOS only."}
-        return self.send_via_applescript(message, chat_title=recipient)
+    def send_message(self, message: str, chat_id: str) -> dict[str, Any]:
+        try:
+            response = self._call("POST", f"{GRAPH}/chats/{chat_id}/messages", {"body": {"content": message}})
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+        return {"status": "sent", "channel": "graph_api", "response": response}

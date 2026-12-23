@@ -1,115 +1,140 @@
-"""Offline tests for Teams client behavior and OS/network boundaries."""
+"""Offline tests for the Graph client. HTTP goes through a fake port."""
 
 from __future__ import annotations
 
 import json
-import subprocess
-from types import SimpleNamespace
 from typing import Any
 
-from teams_mcp.client import TeamsClient
+import pytest
+
+from teams_mcp.auth import AuthError, StaticToken
+from teams_mcp.client import GRAPH, ChatLookupError, TeamsClient, UrllibHttp
 
 
-def test_token_defaults_from_environment(monkeypatch: Any) -> None:
-    monkeypatch.setenv("TEAMS_ACCESS_TOKEN", "test-token")
-    assert TeamsClient().token == "test-token"
-    assert TeamsClient(token="explicit").token == "explicit"
+class FakeHttp:
+    def __init__(self, pages: dict[str, dict[str, Any]] | None = None) -> None:
+        self.pages = pages or {}
+        self.calls: list[tuple[str, str, dict[str, str], bytes | None]] = []
+
+    def request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None = None
+    ) -> dict[str, Any]:
+        self.calls.append((method, url, headers, body))
+        return self.pages.get(url, {"id": "msg-1"})
 
 
-def test_applescript_sends_only_through_mocked_runner(monkeypatch: Any) -> None:
-    calls: list[list[str]] = []
-
-    def fake_run(args: list[str], **_: Any) -> SimpleNamespace:
-        calls.append(args)
-        return SimpleNamespace(stdout="SUCCESS\n")
-
-    monkeypatch.setattr("teams_mcp.client.subprocess.run", fake_run)
-    result = TeamsClient().send_via_applescript('hello "there"', "Example")
-
-    assert result == {"status": "sent", "channel": "applescript", "chat": "Example"}
-    assert calls and calls[0][0:2] == ["osascript", "-e"]
-    assert 'hello \\\"there\\\"' in calls[0][2]
-
-
-def test_applescript_error_and_runner_exceptions_are_reported(monkeypatch: Any) -> None:
-    def failed_run(*_: Any, **__: Any) -> Any:
-        raise subprocess.CalledProcessError(1, "osascript", stderr="denied")
-
-    monkeypatch.setattr("teams_mcp.client.subprocess.run", failed_run)
-    result = TeamsClient().send_via_applescript("unused")
-    assert result == {"status": "error", "error": "ERROR: denied"}
-
-    monkeypatch.setattr(
-        "teams_mcp.client.subprocess.run",
-        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unavailable")),
-    )
-    assert TeamsClient()._run_osascript("script") == "ERROR: unavailable"
-
-
-def test_read_recent_messages_uses_graph_response(monkeypatch: Any) -> None:
-    class Response:
-        def __enter__(self) -> Response:
-            return self
-
-        def __exit__(self, *_: Any) -> None:
-            return None
-
-        def read(self) -> bytes:
-            return json.dumps({"value": [{"id": "chat-1"}]}).encode()
-
-    seen: list[Any] = []
-    monkeypatch.setattr("urllib.request.urlopen", lambda req: (seen.append(req), Response())[1])
-    assert TeamsClient("token").read_recent_messages(3) == [{"id": "chat-1"}]
-    assert "Bearer token" == seen[0].get_header("Authorization")
-    assert "$top=3" in seen[0].full_url
-
-
-def test_read_recent_messages_error_and_desktop_hint(monkeypatch: Any) -> None:
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_: (_ for _ in ()).throw(OSError("offline")))
-    assert TeamsClient("token").read_recent_messages() == [{"error": "offline"}]
-    assert TeamsClient().read_recent_messages()[0]["status"] == "info"
-
-
-def test_graph_send_payload_success_and_error(monkeypatch: Any) -> None:
-    seen: list[Any] = []
-
-    class Response:
-        def __enter__(self) -> Response:
-            return self
-
-        def __exit__(self, *_: Any) -> None:
-            return None
-
-        def read(self) -> bytes:
-            return b'{"id":"sent-1"}'
-
-    monkeypatch.setattr("urllib.request.urlopen", lambda req: (seen.append(req), Response())[1])
-    result = TeamsClient("token").send_message("hello", chat_id="chat/1")
-    assert result == {"status": "sent", "channel": "graph_api", "response": {"id": "sent-1"}}
-    assert json.loads(seen[0].data) == {"body": {"content": "hello"}}
-    assert seen[0].get_method() == "POST"
-
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_: (_ for _ in ()).throw(OSError("offline")))
-    assert TeamsClient("token").send_message("hello", chat_id="chat") == {
-        "status": "error", "error": "offline"
+def _chat(chat_id: str, *members: tuple[str, str | None], kind: str = "oneOnOne") -> dict[str, Any]:
+    return {
+        "id": chat_id,
+        "chatType": kind,
+        "members": [{"displayName": name, "email": email} for name, email in members],
     }
 
 
-def test_send_without_graph_chat_uses_applescript_fallback(monkeypatch: Any) -> None:
-    monkeypatch.setattr("teams_mcp.client.sys.platform", "darwin")
-    called: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(
-        TeamsClient,
-        "send_via_applescript",
-        lambda self, message, chat_title=None: (called.append((message, chat_title)) or {"status": "sent"}),
+ME = ("Me Myself", "me@example.com")
+FIRST = f"{GRAPH}/me/chats?$expand=members&$top=50"
+
+
+def test_read_uses_token_and_returns_chats() -> None:
+    http = FakeHttp({f"{GRAPH}/me/chats?$top=3": {"value": [{"id": "chat-1"}]}})
+    assert TeamsClient("token", http=http).read_recent_messages(3) == [{"id": "chat-1"}]
+    assert http.calls[0][2]["Authorization"] == "Bearer token"
+
+
+def test_read_reports_errors_and_missing_sign_in() -> None:
+    class Broken(FakeHttp):
+        def request(self, *_: Any, **__: Any) -> dict[str, Any]:
+            raise OSError("offline")
+
+    assert TeamsClient("token", http=Broken()).read_recent_messages() == [{"error": "offline"}]
+
+    class NoLogin:
+        def access_token(self) -> str:
+            raise AuthError("Not signed in: run `teams auth login`")
+
+    info = TeamsClient(tokens=NoLogin(), http=FakeHttp()).read_recent_messages()
+    assert info[0]["status"] == "info"
+    assert "teams auth login" in info[0]["message"]
+
+
+def test_send_posts_to_graph_chat() -> None:
+    http = FakeHttp()
+    result = TeamsClient(tokens=StaticToken("t"), http=http).send_message("hello", chat_id="19:abc")
+    assert result == {"status": "sent", "channel": "graph_api", "response": {"id": "msg-1"}}
+    method, url, _, body = http.calls[0]
+    assert (method, url) == ("POST", f"{GRAPH}/chats/19:abc/messages")
+    assert json.loads(body or b"") == {"body": {"content": "hello"}}
+
+
+def test_send_errors_are_returned() -> None:
+    class Broken(FakeHttp):
+        def request(self, *_: Any, **__: Any) -> dict[str, Any]:
+            raise OSError("403")
+
+    assert TeamsClient("t", http=Broken()).send_message("hi", chat_id="c") == {
+        "status": "error",
+        "error": "403",
+    }
+
+
+def test_resolve_by_display_name_or_email_across_pages() -> None:
+    second = f"{GRAPH}/me/chats?page=2"
+    http = FakeHttp(
+        {
+            FIRST: {
+                "value": [
+                    _chat("group", ME, ("Ana Diaz", "ana@example.com"), kind="group"),
+                    _chat("c-bob", ME, ("Bob Lee", "bob@example.com")),
+                ],
+                "@odata.nextLink": second,
+            },
+            second: {"value": [_chat("c-ana", ME, ("Ana Diaz", "ana@example.com"))]},
+        }
     )
-    assert TeamsClient("token").send_message("hello", recipient="Person") == {"status": "sent"}
-    assert called == [("hello", "Person")]
+    client = TeamsClient("t", http=http)
+    assert client.resolve_chat("ana diaz") == {"id": "c-ana", "name": "Ana Diaz"}
+    assert client.resolve_chat("BOB@example.com") == {"id": "c-bob", "name": "Bob Lee"}
 
 
-def test_send_without_graph_chat_never_automates_the_desktop_on_linux(monkeypatch: Any) -> None:
-    monkeypatch.setattr("teams_mcp.client.sys.platform", "linux")
-    monkeypatch.setattr("teams_mcp.client.subprocess.run", lambda *_a, **_k: 1 / 0)
-    result = TeamsClient("token").send_message("hello", recipient="Person")
-    assert result["status"] == "error"
-    assert "TEAMS_ACCESS_TOKEN" in result["error"]
+def test_resolve_zero_or_several_matches_never_guesses() -> None:
+    http = FakeHttp(
+        {
+            FIRST: {
+                "value": [
+                    _chat("c-1", ME, ("Sam Park", "sam1@example.com")),
+                    _chat("c-2", ME, ("Sam Park", "sam2@example.com")),
+                    _chat("c-3", ME, ("No Mail", None)),
+                ]
+            }
+        }
+    )
+    client = TeamsClient("t", http=http)
+    with pytest.raises(ChatLookupError, match="No one-on-one chat"):
+        client.resolve_chat("Nobody")
+    with pytest.raises(ChatLookupError, match="2 one-on-one chats"):
+        client.resolve_chat("Sam Park")
+    with pytest.raises(ChatLookupError, match="empty"):
+        client.resolve_chat("  ")
+
+
+def test_urllib_adapter_builds_request(monkeypatch: Any) -> None:
+    seen: list[Any] = []
+
+    class Response:
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+    monkeypatch.setattr(
+        "teams_mcp.client.urllib.request.urlopen",
+        lambda req, timeout: (seen.append((req, timeout)), Response())[1],
+    )
+    result = UrllibHttp().request("POST", "https://graph.invalid/x", {"A": "b"}, b"{}")
+    assert result == {"ok": True}
+    assert seen[0][0].get_method() == "POST"
+    assert seen[0][0].data == b"{}"
